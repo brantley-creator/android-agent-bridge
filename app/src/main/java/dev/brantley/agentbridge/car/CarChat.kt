@@ -20,7 +20,7 @@ class CarChat(
     )
 
     val history = CarHistory()
-    private val pending = ArrayDeque<String>()
+    private val pending = ArrayDeque<PendingSay>()
     private val lock = Any()
     private val driveLock = Any()
     private val prompted = HashSet<String>()
@@ -38,13 +38,14 @@ class CarChat(
             showCurrent(bot, alert = false)
             return
         }
-        history.add(bot, CarLine(fromMe = true, text = clean, at = clock()))
+        val sentAt = clock()
+        history.add(bot, CarLine(fromMe = true, text = clean, at = sentAt))
         showCurrent(bot, alert = false)
-        val frame = CarFrames.say(UUID.randomUUID().toString(), bot, clean)
+        val frame = CarFrames.say(UUID.randomUUID().toString(), bot, clean, sentAt)
         val sent = synchronized(lock) { sender?.invoke(frame) == true }
         if (!sent) {
             synchronized(lock) {
-                pending.addLast(frame)
+                pending.addLast(PendingSay(frame, sentAt, bot))
                 while (pending.size > 20) pending.removeFirst()
             }
             BridgeLog.d(TAG, "car.say queued until the car socket connects")
@@ -120,14 +121,24 @@ class CarChat(
     }
 
     fun onConnected() {
-        val toSend: List<String>
+        val dropped: List<PendingSay>
         synchronized(lock) {
             val current = sender ?: return
             current(CarFrames.sync())
-            toSend = pending.toList()
+            val now = clock()
+            val fresh = ArrayList<PendingSay>()
+            val expired = ArrayList<PendingSay>()
+            for (item in pending) {
+                if (now - item.sentAt > CAR_PENDING_MAX_AGE_MS) expired.add(item) else fresh.add(item)
+            }
             pending.clear()
-            val failed = toSend.filterNot { current(it) }
+            val failed = fresh.filterNot { current(it.frame) }
             failed.forEach { pending.addLast(it) }
+            dropped = expired
+        }
+        for (item in dropped) {
+            history.add(item.bot, CarLine(fromMe = false, text = STALE_PENDING_NOTE, at = clock()))
+            showCurrent(item.bot, alert = true)
         }
     }
 
@@ -138,13 +149,20 @@ class CarChat(
                 history.add(bot, CarLine(fromMe = false, text = frame.text, at = clock()))
                 showCurrent(bot, alert = true)
             }
-            is CarInbound.Status ->
-                if (frame.webhook == "failed") {
+            is CarInbound.Status -> when (frame.webhook) {
+                "failed" -> {
                     BridgeLog.e(TAG, "car webhook failed status=${frame.status}")
                     val bot = bots.first()
                     history.add(bot, CarLine(false, "I couldn't reach your agent. The message is saved on the relay.", clock()))
                     showCurrent(bot, alert = true)
                 }
+                "stale" -> {
+                    BridgeLog.d(TAG, "car webhook stale")
+                    val bot = bots.first()
+                    history.add(bot, CarLine(false, STALE_DELIVERY_NOTE, clock()))
+                    showCurrent(bot, alert = true)
+                }
+            }
             is CarInbound.Error -> BridgeLog.e(TAG, "car frame rejected: ${frame.error}")
             is CarInbound.Ack, null -> Unit
         }
@@ -163,7 +181,12 @@ class CarChat(
         notifier.show(bot, lines, unread, alert, standing)
     }
 
+    private data class PendingSay(val frame: String, val sentAt: Long, val bot: String)
+
     companion object {
         private const val TAG = "CarChat"
+        const val CAR_PENDING_MAX_AGE_MS = 5 * 60_000L
+        const val STALE_PENDING_NOTE = "Not sent: this message was more than 5 minutes old."
+        const val STALE_DELIVERY_NOTE = "Not delivered: this message was too old to send."
     }
 }

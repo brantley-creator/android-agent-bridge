@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { carReply } from "../src/car.js";
+import { carReply, inboxMessages } from "../src/car.js";
 import { startFakeRelay, type FakeRelay } from "./fake-relay.js";
 
 const root = join(import.meta.dirname, "..");
@@ -63,10 +63,33 @@ describe("abridge car", () => {
   it("prints queued car.say lines with inbox and listen --once", async () => {
     const inbox = await run(["car", "inbox"], env());
     expect(inbox.code).toBe(0);
-    expect(JSON.parse(inbox.stdout.trim())).toMatchObject({ type: "car.say", seq: 1, bot: "Travel Bot", text: "find a hotel" });
+    expect(JSON.parse(inbox.stdout.trim())).toMatchObject({
+      type: "car.say",
+      seq: 1,
+      bot: "Travel Bot",
+      text: "find a hotel",
+      sentAt: "2026-01-02T03:03:45.000Z",
+      ageSeconds: 20,
+      stale: false,
+    });
     const after = await run(["car", "listen", "--once", "--after", "1"], env());
     expect(after.code).toBe(0);
     expect(after.stdout.trim()).toBe("");
+  });
+
+  it("passes spoken time and age through inboxMessages unchanged", () => {
+    const message = {
+      seq: 4,
+      id: "m4",
+      bot: "Travel Bot",
+      text: "find a hotel",
+      at: "2026-12-09T15:10:00.000Z",
+      sentAt: "2026-12-09T15:09:40.000Z",
+      sentAtMs: 1796828980000,
+      ageSeconds: 20,
+      stale: false,
+    };
+    expect(inboxMessages({ id: "car_inbox", ok: true, data: { messages: [message] } })).toEqual([message]);
   });
 
   it("maps an unreachable relay to RELAY_UNREACHABLE", async () => {

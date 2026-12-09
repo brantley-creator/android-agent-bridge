@@ -16,12 +16,16 @@ import {
   CAR_KEEP_MS,
   CAR_OUTBOX_KEEP,
   CAR_WEBHOOK_TIMEOUT_MS,
+  ageSecondsBetween,
   buildWebhookRequest,
+  carMaxAgeMs,
+  carTiming,
   parseCarReply,
   parseCarSay,
   webhookTarget,
   type CarReply,
   type CarSay,
+  type CarTiming,
 } from "./car";
 
 type Role = "device" | "agent" | "car";
@@ -40,6 +44,7 @@ interface InboxRow {
   bot: string;
   text: string;
   at: number;
+  sent_at: number | null;
   [key: string]: SqlStorageValue;
 }
 
@@ -66,6 +71,13 @@ interface PairRow {
 }
 
 export class Room extends DurableObject<Env> {
+  /**
+   * Per-room override for car age and webhook settings. Production leaves this
+   * unset. Tests set it on one room so the suite can turn the webhook on
+   * without changing the worker env other rooms see.
+   */
+  testEnv?: Pick<Env, "CAR_WEBHOOK_URL" | "CAR_MAX_AGE_SECONDS">;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
@@ -84,7 +96,8 @@ export class Room extends DurableObject<Env> {
           id TEXT NOT NULL,
           bot TEXT NOT NULL,
           text TEXT NOT NULL,
-          at INTEGER NOT NULL
+          at INTEGER NOT NULL,
+          sent_at INTEGER
         );
         CREATE TABLE IF NOT EXISTS car_outbox (
           seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,7 +107,19 @@ export class Room extends DurableObject<Env> {
           at INTEGER NOT NULL
         );
       `);
+      this.ensureCarInbox();
     });
+  }
+
+  private readEnv(): Env {
+    return this.testEnv === undefined ? this.env : { ...this.env, ...this.testEnv };
+  }
+
+  /** Adds sent_at to rooms created before that column existed. Safe to call more than once. */
+  private ensureCarInbox(): void {
+    const columns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(car_inbox)").toArray();
+    const hasSentAt = columns.some((column) => String(column.name) === "sent_at");
+    if (!hasSentAt) this.ctx.storage.sql.exec("ALTER TABLE car_inbox ADD COLUMN sent_at INTEGER");
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -260,25 +285,42 @@ export class Room extends DurableObject<Env> {
       safeSend(ws, JSON.stringify({ type: "car.error", error: "bad_frame" }));
       return;
     }
-    const at = Date.now();
+    const receivedAt = Date.now();
+    const timing = carTiming(say.sentAt, receivedAt, carMaxAgeMs(this.readEnv()));
+    this.ensureCarInbox();
     this.ctx.storage.sql.exec(
-      "INSERT INTO car_inbox (id, bot, text, at) VALUES (?, ?, ?, ?)",
+      "INSERT INTO car_inbox (id, bot, text, at, sent_at) VALUES (?, ?, ?, ?, ?)",
       say.id,
       say.bot,
       say.text,
-      at,
+      timing.receivedAt,
+      timing.spokenAt,
     );
-    this.pruneCar(at);
-    const webhook = webhookTarget(this.env) ? "pending" : "off";
-    console.log(JSON.stringify({ event: "car_say", bytes: say.text.length, webhook }));
+    this.pruneCar(timing.receivedAt);
+    const webhook = webhookTarget(this.readEnv()) ? "pending" : "off";
+    console.log(JSON.stringify({ event: "car_say", bytes: say.text.length, webhook: timing.stale ? "stale" : webhook }));
     safeSend(ws, JSON.stringify({ type: "car.ack", id: say.id, queued: true, webhook }));
+    if (timing.stale) {
+      // Stored for the audit trail. Not forwarded. No message text in the log.
+      console.log(JSON.stringify({ event: "car_webhook", status: "stale" }));
+      safeSend(ws, JSON.stringify({ type: "car.status", id: say.id, webhook: "stale", status: 0 }));
+      return;
+    }
     if (webhook === "pending") {
-      this.ctx.waitUntil(this.sendWebhook(say, attachment.room ?? "", attachment.origin ?? "", at));
+      this.ctx.waitUntil(this.sendWebhook(say, attachment.room ?? "", attachment.origin ?? "", timing));
     }
   }
 
-  private async sendWebhook(say: CarSay, room: string, origin: string, at: number): Promise<void> {
-    const request = buildWebhookRequest(this.env, say, { room, origin, at });
+  private async sendWebhook(say: CarSay, room: string, origin: string, timing: CarTiming): Promise<void> {
+    // One attempt. There is no retry. A later retry must call carTiming again
+    // and must not POST a message that is already past the max age.
+    const request = buildWebhookRequest(this.readEnv(), say, {
+      room,
+      origin,
+      at: timing.receivedAt,
+      spokenAt: timing.spokenAt,
+      stale: false,
+    });
     if (!request) return;
     let status = 0;
     try {
@@ -297,15 +339,30 @@ export class Room extends DurableObject<Env> {
   }
 
   private flushOutbox(ws: WebSocket): void {
+    const now = Date.now();
+    const maxAgeMs = carMaxAgeMs(this.readEnv());
     const rows = this.ctx.storage.sql
       .exec<OutboxRow>("SELECT seq, bot, text, reply_to, at FROM car_outbox ORDER BY seq")
       .toArray();
+    let skipped = 0;
+    const logSkipped = () => {
+      if (skipped > 0) console.log(JSON.stringify({ event: "car_reply_stale", count: skipped }));
+    };
     for (const row of rows) {
+      if (now - Number(row.at) > maxAgeMs) {
+        this.ctx.storage.sql.exec("DELETE FROM car_outbox WHERE seq = ?", row.seq);
+        skipped += 1;
+        continue;
+      }
       const reply: CarReply = { bot: String(row.bot), text: String(row.text) };
       if (row.reply_to) reply.replyTo = String(row.reply_to);
-      if (!safeSend(ws, carReplyFrame(reply, Number(row.at)))) return;
+      if (!safeSend(ws, carReplyFrame(reply, Number(row.at)))) {
+        logSkipped();
+        return;
+      }
       this.ctx.storage.sql.exec("DELETE FROM car_outbox WHERE seq = ?", row.seq);
     }
+    logSkipped();
   }
 
   private pruneCar(now: number): void {
@@ -358,21 +415,32 @@ export class Room extends DurableObject<Env> {
     const after = Number.parseInt(url.searchParams.get("after") ?? "0", 10);
     const limitRaw = Number.parseInt(url.searchParams.get("limit") ?? "50", 10);
     const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 200) : 50;
-    this.pruneCar(Date.now());
+    const now = Date.now();
+    const maxAgeMs = carMaxAgeMs(this.readEnv());
+    this.ensureCarInbox();
+    this.pruneCar(now);
     const rows = this.ctx.storage.sql
       .exec<InboxRow>(
-        "SELECT seq, id, bot, text, at FROM car_inbox WHERE seq > ? ORDER BY seq LIMIT ?",
+        "SELECT seq, id, bot, text, at, sent_at FROM car_inbox WHERE seq > ? ORDER BY seq LIMIT ?",
         Number.isFinite(after) ? after : 0,
         limit,
       )
       .toArray();
-    const messages = rows.map((row) => ({
-      seq: Number(row.seq),
-      id: String(row.id),
-      bot: String(row.bot),
-      text: String(row.text),
-      at: new Date(Number(row.at)).toISOString(),
-    }));
+    const messages = rows.map((row) => {
+      const receivedAt = Number(row.at);
+      const sentAtMs = row.sent_at === null || row.sent_at === undefined ? receivedAt : Number(row.sent_at);
+      return {
+        seq: Number(row.seq),
+        id: String(row.id),
+        bot: String(row.bot),
+        text: String(row.text),
+        at: new Date(receivedAt).toISOString(),
+        sentAt: new Date(sentAtMs).toISOString(),
+        sentAtMs,
+        ageSeconds: ageSecondsBetween(now, sentAtMs),
+        stale: now - sentAtMs > maxAgeMs,
+      };
+    });
     return Response.json({ ok: true, messages });
   }
 

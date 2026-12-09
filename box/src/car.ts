@@ -10,6 +10,12 @@ export interface CarMessage {
   bot: string;
   text: string;
   at: string;
+  /** When the driver spoke. Falls back to `at` for rows stored before sentAt existed. */
+  sentAt?: string;
+  sentAtMs?: number;
+  /** Age at the time the inbox was read, whole seconds. */
+  ageSeconds?: number;
+  stale?: boolean;
 }
 
 type Fetch = typeof fetch;

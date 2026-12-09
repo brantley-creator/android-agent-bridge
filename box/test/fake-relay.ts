@@ -65,7 +65,19 @@ export async function startFakeRelay(): Promise<FakeRelay> {
   const gate = { hold: false };
   const extras: Ws[] = [];
 
-  const carInbox = [{ seq: 1, id: "m1", bot: "Travel Bot", text: "find a hotel", at: "2026-01-02T03:04:05.000Z" }];
+  const carInbox = [
+    {
+      seq: 1,
+      id: "m1",
+      bot: "Travel Bot",
+      text: "find a hotel",
+      at: "2026-01-02T03:04:05.000Z",
+      sentAt: "2026-01-02T03:03:45.000Z",
+      sentAtMs: Date.parse("2026-01-02T03:03:45.000Z"),
+      ageSeconds: 20,
+      stale: false,
+    },
+  ];
   const carReplies: unknown[] = [];
   const server = createServer((req, res) => {
     const carPath = (req.url ?? "").match(/^\/v1\/room\/([^/]+)\/car\/(reply|inbox)(\?.*)?$/);

@@ -9,4 +9,10 @@ export interface Env {
   CAR_WEBHOOK_AUTH_HEADER?: string;
   /** Optional. Word placed before the key. Default "Bearer". Set to "none" to send the raw key. */
   CAR_WEBHOOK_AUTH_SCHEME?: string;
+  /**
+   * Optional. Not a secret. Positive integer seconds. car.say older than this is
+   * stored but not POSTed to the webhook, and a queued car.reply older than this
+   * is dropped on sync. Missing or invalid values use 300.
+   */
+  CAR_MAX_AGE_SECONDS?: string;
 }

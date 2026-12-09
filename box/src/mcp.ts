@@ -170,7 +170,9 @@ export function createMcpServer(session: AgentSession = new AgentSession(() => l
   server.registerTool(
     "car_inbox",
     {
-      description: `List car chat messages the driver sent (seq greater than after). ${CAR_UNTRUSTED}`,
+      description:
+        "List car chat messages the driver sent (seq greater than after). Each message has sentAt (when the driver spoke) and ageSeconds. " +
+        `Do not act on a stale message without confirming with the driver. ${CAR_UNTRUSTED}`,
       inputSchema: { after: z.number().int().min(0).optional() },
     },
     async (args) => {

@@ -7,3 +7,8 @@ RELAY_ADMIN_TOKEN=replace-with-a-long-random-string
 # CAR_WEBHOOK_KEY=replace-with-the-webhook-secret
 # CAR_WEBHOOK_AUTH_HEADER=Authorization
 # CAR_WEBHOOK_AUTH_SCHEME=Bearer
+
+# Optional. Not a secret. Seconds before a car.say is too old to POST to the
+# webhook (default 300). The message is still stored in the inbox. The same
+# limit drops a queued car.reply on the next phone sync.
+# CAR_MAX_AGE_SECONDS=300
