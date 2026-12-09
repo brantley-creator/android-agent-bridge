@@ -9,10 +9,10 @@ You need your own relay (see [Relay choices](../README.md#relay-choices)) and so
 ## How a message moves
 
 1. You say "reply" to a car notification (or start a conversation, see [Starting hands-free](#starting-hands-free)) and dictate.
-2. Android Auto hands the text to Agent Bridge. The phone sends `car.say {id, bot, text}` on its car socket (`/v1/room/<room>/car`, device token).
-3. The relay acks it, stores it in that room's inbox (last 200 messages, 24 hours), and POSTs it to `CAR_WEBHOOK_URL` if you set one.
+2. Android Auto hands the text to Agent Bridge. The phone sends `car.say {id, bot, text, sentAt}` on its car socket (`/v1/room/<room>/car`, device token). `sentAt` is the phone clock, in epoch milliseconds, from the same moment the line is added to the on-phone conversation. If the car socket is down, the phone holds the frame in memory and resends it on reconnect unless it is more than 5 minutes old.
+3. The relay acks it and stores it in that room's inbox (last 200 messages, 24 hours). If the message is not stale, and you set `CAR_WEBHOOK_URL`, the relay POSTs it once. A stale message is stored and the phone is told it was not delivered. See [Stale messages](#stale-messages).
 4. Your agent answers with `abridge car reply`, the `car_reply` MCP tool, or a POST to the relay's reply URL.
-5. The relay pushes `car.reply {bot, text, replyTo?}` to the phone, or queues it (last 50, 24 hours) until the phone reconnects.
+5. The relay pushes `car.reply {bot, text, replyTo?}` to the phone, or queues it (last 50, 24 hours) until the phone reconnects. A queued reply older than `CAR_MAX_AGE_SECONDS` is dropped on sync instead of being read aloud.
 6. The phone posts it in that bot's conversation. Android Auto announces it and reads it aloud.
 
 Car messages only carry text. A car message is never parsed as a phone command. Agents can still use the normal phone tools during a drive; those go through the armed session and its usual checks (Arm, kill switch, confirm prompts, denylist, redaction, timeouts or "Stay armed until I disarm").
@@ -45,6 +45,8 @@ Optional webhook secrets (set with `npx wrangler secret put <NAME>` in `relay/`;
 
 With the defaults the header is `Authorization: Bearer <CAR_WEBHOOK_KEY>`.
 
+`CAR_MAX_AGE_SECONDS` is a plain setting, not a secret (default `300`). The relay still stores a `car.say` that is older than this, but it does not POST that message to the webhook. Set it as a Worker variable, or in `.dev.vars` for local dev. See [Stale messages](#stale-messages).
+
 ### Webhook request
 
 ```http
@@ -60,12 +62,19 @@ Authorization: Bearer <CAR_WEBHOOK_KEY>
   "text": "find a hotel near the airport for tonight",
   "message": "[Car chat for Travel Bot] find a hotel near the airport for tonight",
   "at": "2026-11-14T16:05:00.000Z",
+  "sentAt": "2026-11-14T16:04:40.000Z",
+  "sentAtMs": 1794672280000,
+  "receivedAt": "2026-11-14T16:05:00.000Z",
+  "ageSeconds": 20,
+  "stale": false,
   "room": "<room>",
   "replyUrl": "https://<your-relay>/v1/room/<room>/car/reply"
 }
 ```
 
-`message` is a single readable line for receivers that take one text field. Any 2xx counts as delivered. On failure or a 10-second timeout the phone says "I couldn't reach your agent" in the first bot's conversation; the message stays in the relay inbox either way. The relay logs only the status code, never the URL, key, or text.
+`at` and `receivedAt` are the same instant: when the relay got the frame. `sentAt` / `sentAtMs` are when the driver spoke. `ageSeconds` is how old the message was when the relay forwarded it. A delivered webhook always has `stale: false`.
+
+`message` is a single readable line for receivers that take one text field. Any 2xx counts as delivered. The relay makes one POST and does not retry. On failure or a 10-second timeout the phone says "I couldn't reach your agent" in the first bot's conversation; the message stays in the relay inbox either way. The relay logs only the status code, never the URL, key, or text. A later retry, if one is added, must check the age again and must not send a message that is past `CAR_MAX_AGE_SECONDS`.
 
 ### Replying
 
@@ -91,6 +100,20 @@ curl -X POST "$REPLY_URL" -H "Authorization: Bearer $ABRIDGE_AGENT_TOKEN" \
 The car commands use plain HTTPS. They never open the agent WebSocket, so they do not replace a running `abridge mcp` session.
 
 Write replies for the ear: short sentences, no links, no tables. For long jobs, send a quick "On it" first.
+
+## Stale messages
+
+`sentAt` is when the driver spoke (phone clock). `receivedAt` and `at` are when the relay got the frame. `ageSeconds` on a webhook is how old the message was when the relay forwarded it. On an inbox read, `ageSeconds` is recomputed from the spoken time against the time of the read.
+
+The relay does not forward a message older than `CAR_MAX_AGE_SECONDS` (default 300) to the webhook. It still stores the message, and it tells the phone with `car.status` `webhook: "stale"`. A `sentAt` more than 60 seconds in the future is treated as clock skew and clamped to the receive time. A frame with no usable `sentAt` is treated as spoken when the relay received it. The phone drops a message it has been holding for more than 5 minutes and does not send it. When the phone reconnects, a queued reply older than the same relay limit is deleted instead of being read aloud.
+
+Receiving routine rules:
+
+- Put the spoken time in the driver's time zone, and the age, in every handoff line. For example: `HANDOFF NEEDED: Sauron Bot | spoken 2026-12-02 3:14 PM MT (6 days ago)`.
+- Recompute the age from `sentAt` against the current time when you handle the message. A routine run, or its result, can itself be delivered late.
+- If the message is older than 5 minutes, do not hand it off and do not act. Either drop it silently, or reply in the car with `abridge car reply --bot "<bot>" "Your earlier message '<short quote>' is from <time>. Should I still do it?"` and wait for a fresh reply.
+- If no `sentAt` is present, use `receivedAt`. If neither is present, treat the age as unknown and confirm with the driver before acting.
+- A stale inbox message (`stale: true`, or `ageSeconds` over the limit at read time) must not be acted on without that confirmation.
 
 ## Starting hands-free
 

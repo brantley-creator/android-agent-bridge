@@ -1,6 +1,6 @@
-import { env, SELF } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
-import { buildWebhookRequest, parseCarReply, parseCarSay, webhookTarget } from "../src/car";
+import { env, fetchMock, runInDurableObject, SELF } from "cloudflare:test";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { buildWebhookRequest, carMaxAgeSeconds, carTiming, parseCarReply, parseCarSay, webhookTarget } from "../src/car";
 import type { Env } from "../src/env";
 
 const ADMIN = "test-admin-token";
@@ -98,6 +98,22 @@ describe("car frame parsing", () => {
     });
   });
 
+  it("keeps a valid numeric sentAt and ignores a string, negative, or NaN sentAt", () => {
+    expect(parseCarSay({ type: "car.say", id: "m1", bot: "B", text: "t", sentAt: 1_700_000_000_000 })).toEqual({
+      id: "m1",
+      bot: "B",
+      text: "t",
+      sentAt: 1_700_000_000_000,
+    });
+    for (const sentAt of ["1700000000000", -5, Number.NaN, 0, 1.5, Number.POSITIVE_INFINITY]) {
+      expect(parseCarSay({ type: "car.say", id: "m1", bot: "B", text: "t", sentAt })).toEqual({
+        id: "m1",
+        bot: "B",
+        text: "t",
+      });
+    }
+  });
+
   it("rejects a wrong type, empty fields, and oversize text", () => {
     expect(parseCarSay({ type: "car.reply", id: "m1", bot: "b", text: "t" })).toBeNull();
     expect(parseCarSay({ type: "car.say", id: "", bot: "b", text: "t" })).toBeNull();
@@ -116,7 +132,9 @@ describe("car frame parsing", () => {
 
 describe("car webhook request", () => {
   const say = { id: "m1", bot: "Travel Bot", text: "find a hotel" };
-  const context = { room: "ROOMABC12345", origin: "https://relay.example", at: Date.UTC(2026, 0, 2, 3, 4, 5) };
+  const at = Date.UTC(2026, 0, 2, 3, 4, 5);
+  const spokenAt = at - 20_000;
+  const context = { room: "ROOMABC12345", origin: "https://relay.example", at, spokenAt, stale: false };
 
   it("is off unless an https URL is configured", () => {
     expect(webhookTarget({} as Env)).toBeNull();
@@ -146,8 +164,29 @@ describe("car webhook request", () => {
       text: "find a hotel",
       message: "[Car chat for Travel Bot] find a hotel",
       at: "2026-01-02T03:04:05.000Z",
+      sentAt: "2026-01-02T03:03:45.000Z",
+      sentAtMs: spokenAt,
+      receivedAt: "2026-01-02T03:04:05.000Z",
+      ageSeconds: 20,
+      stale: false,
       room: "ROOMABC12345",
       replyUrl: "https://relay.example/v1/room/ROOMABC12345/car/reply",
+    });
+  });
+
+  it("treats a missing spoken time as the receive time", async () => {
+    const request = buildWebhookRequest(
+      { CAR_WEBHOOK_URL: "https://hooks.example/car" } as Env,
+      say,
+      { room: "ROOMABC12345", origin: "https://relay.example", at },
+    );
+    expect(await request!.json()).toMatchObject({
+      at: "2026-01-02T03:04:05.000Z",
+      sentAt: "2026-01-02T03:04:05.000Z",
+      sentAtMs: at,
+      receivedAt: "2026-01-02T03:04:05.000Z",
+      ageSeconds: 0,
+      stale: false,
     });
   });
 
@@ -272,5 +311,253 @@ describe("car chat through the relay", () => {
 
   it("keeps the env free of webhook config in tests", () => {
     expect(env.CAR_WEBHOOK_URL).toBeUndefined();
+  });
+});
+
+describe("car age limits", () => {
+  it("defaults an invalid max age to 300 seconds and clamps future sentAt", () => {
+    expect(carMaxAgeSeconds({} as Env)).toBe(300);
+    expect(carMaxAgeSeconds({ CAR_MAX_AGE_SECONDS: "" } as Env)).toBe(300);
+    expect(carMaxAgeSeconds({ CAR_MAX_AGE_SECONDS: "nope" } as Env)).toBe(300);
+    expect(carMaxAgeSeconds({ CAR_MAX_AGE_SECONDS: "0" } as Env)).toBe(300);
+    expect(carMaxAgeSeconds({ CAR_MAX_AGE_SECONDS: "-4" } as Env)).toBe(300);
+    expect(carMaxAgeSeconds({ CAR_MAX_AGE_SECONDS: "60.5" } as Env)).toBe(300);
+    expect(carMaxAgeSeconds({ CAR_MAX_AGE_SECONDS: " 60 " } as Env)).toBe(60);
+
+    const receivedAt = 1_700_000_000_000;
+    expect(carTiming(receivedAt + 120_000, receivedAt, 300_000)).toMatchObject({
+      spokenAt: receivedAt,
+      ageSeconds: 0,
+      stale: false,
+    });
+    expect(carTiming(receivedAt + 30_000, receivedAt, 300_000).spokenAt).toBe(receivedAt + 30_000);
+    expect(carTiming(receivedAt - 360_000, receivedAt, 300_000).stale).toBe(true);
+    expect(carTiming(undefined, receivedAt, 60_000).stale).toBe(false);
+  });
+});
+
+const WEBHOOK_URL = "https://hooks.example/car";
+const webhookPosts: string[] = [];
+
+function webhookBodyText(body: unknown): string {
+  if (typeof body === "string") return body;
+  if (body instanceof Uint8Array) return new TextDecoder().decode(body);
+  if (body instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(body));
+  return "";
+}
+
+describe("car stale gate", () => {
+  beforeAll(() => {
+    fetchMock.activate();
+    fetchMock
+      .get("https://hooks.example")
+      .intercept({ path: "/car", method: "POST" })
+      .reply(200, (opts) => {
+        webhookPosts.push(webhookBodyText(opts.body));
+        return "ok";
+      })
+      .persist();
+  });
+
+  afterAll(() => {
+    fetchMock.deactivate();
+  });
+
+  async function sayFromCar(
+    sentAt: number | undefined,
+    id: string,
+    maxAge = "",
+  ): Promise<{
+    room: string;
+    agentToken: string;
+    ack: Record<string, unknown>;
+    status: Record<string, unknown>;
+    posts: number;
+  }> {
+    const paired = await pair();
+    const stub = env.ROOM.get(env.ROOM.idFromName(paired.room));
+    await runInDurableObject(stub, async (instance) => {
+      (instance as { testEnv?: { CAR_WEBHOOK_URL?: string; CAR_MAX_AGE_SECONDS?: string } }).testEnv = {
+        CAR_WEBHOOK_URL: WEBHOOK_URL,
+        CAR_MAX_AGE_SECONDS: maxAge,
+      };
+    });
+    const car = accept(await openSocket(paired.room, "car", paired.deviceToken));
+    const frames = collector(car);
+    const payload: Record<string, unknown> = { type: "car.say", id, bot: "Travel Bot", text: "find a hotel" };
+    if (sentAt !== undefined) payload.sentAt = sentAt;
+    const before = webhookPosts.length;
+    car.send(JSON.stringify(payload));
+    const ack = await frames.next((frame) => frame.type === "car.ack" && frame.id === id);
+    const status = await frames.next((frame) => frame.type === "car.status" && frame.id === id);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    car.close(1000, "done");
+    return { room: paired.room, agentToken: paired.agentToken, ack, status, posts: webhookPosts.length - before };
+  }
+
+  it("stores a 6 minute old car.say and does not post it to the webhook", async () => {
+    const sentAt = Date.now() - 6 * 60_000;
+    const result = await sayFromCar(sentAt, "m-stale");
+    expect(result.ack).toMatchObject({ type: "car.ack", id: "m-stale", queued: true, webhook: "pending" });
+    expect(result.status).toEqual({ type: "car.status", id: "m-stale", webhook: "stale", status: 0 });
+    expect(result.posts).toBe(0);
+    const listed = (await (await inbox(result.room, result.agentToken)).json()) as {
+      messages: Array<{ id: string; stale: boolean; sentAtMs: number; text: string }>;
+    };
+    expect(listed.messages).toEqual([
+      expect.objectContaining({ id: "m-stale", text: "find a hotel", sentAtMs: sentAt, stale: true }),
+    ]);
+  });
+
+  it("forwards a 1 minute old car.say once with ageSeconds around 60", async () => {
+    const sentAt = Date.now() - 60_000;
+    const result = await sayFromCar(sentAt, "m-fresh");
+    expect(result.status).toEqual({ type: "car.status", id: "m-fresh", webhook: "sent", status: 200 });
+    expect(result.posts).toBe(1);
+    const body = JSON.parse(webhookPosts[webhookPosts.length - 1]) as {
+      sentAtMs: number;
+      ageSeconds: number;
+      stale: boolean;
+      at: string;
+      receivedAt: string;
+      sentAt: string;
+    };
+    expect(body.sentAtMs).toBe(sentAt);
+    expect(body.sentAt).toBe(new Date(sentAt).toISOString());
+    expect(body.at).toBe(body.receivedAt);
+    expect(body.ageSeconds).toBeGreaterThanOrEqual(60);
+    expect(body.ageSeconds).toBeLessThanOrEqual(62);
+    expect(body.stale).toBe(false);
+  });
+
+  it("forwards a car.say with no sentAt as spoken at receipt", async () => {
+    const result = await sayFromCar(undefined, "m-none");
+    expect(result.status).toMatchObject({ type: "car.status", id: "m-none", webhook: "sent" });
+    expect(result.posts).toBe(1);
+    const body = JSON.parse(webhookPosts[webhookPosts.length - 1]) as {
+      sentAt: string;
+      receivedAt: string;
+      at: string;
+      ageSeconds: number;
+      stale: boolean;
+      sentAtMs: number;
+    };
+    expect(body.sentAt).toBe(body.receivedAt);
+    expect(body.at).toBe(body.receivedAt);
+    expect(body.sentAtMs).toBe(Date.parse(body.receivedAt));
+    expect(body.ageSeconds).toBe(0);
+    expect(body.stale).toBe(false);
+  });
+
+  it("uses CAR_MAX_AGE_SECONDS and falls back to 300 when the value is invalid", async () => {
+    const stale = await sayFromCar(Date.now() - 2 * 60_000, "m-limit", "60");
+    expect(stale.status).toEqual({ type: "car.status", id: "m-limit", webhook: "stale", status: 0 });
+    expect(stale.posts).toBe(0);
+    const fresh = await sayFromCar(Date.now() - 2 * 60_000, "m-fallback", "nope");
+    expect(fresh.status).toMatchObject({ webhook: "sent" });
+    expect(fresh.posts).toBe(1);
+    const body = JSON.parse(webhookPosts[webhookPosts.length - 1]) as { ageSeconds: number; stale: boolean };
+    expect(body.stale).toBe(false);
+    expect(body.ageSeconds).toBeGreaterThanOrEqual(120);
+    expect(body.ageSeconds).toBeLessThan(130);
+  });
+
+  it("returns sentAt, ageSeconds, and stale from the inbox", async () => {
+    const paired = await pair();
+    const spoken = Date.now() - 30_000;
+    const car = accept(await openSocket(paired.room, "car", paired.deviceToken));
+    const frames = collector(car);
+    car.send(JSON.stringify({ type: "car.say", id: "m-age", bot: "Travel Bot", text: "hello", sentAt: spoken }));
+    await frames.next((frame) => frame.type === "car.ack" && frame.id === "m-age");
+    const listed = (await (await inbox(paired.room, paired.agentToken)).json()) as {
+      messages: Array<{
+        id: string;
+        at: string;
+        sentAt: string;
+        sentAtMs: number;
+        ageSeconds: number;
+        stale: boolean;
+      }>;
+    };
+    const message = listed.messages.find((item) => item.id === "m-age");
+    expect(message).toMatchObject({
+      sentAt: new Date(spoken).toISOString(),
+      sentAtMs: spoken,
+      stale: false,
+    });
+    expect(message!.ageSeconds).toBeGreaterThanOrEqual(30);
+    expect(message!.ageSeconds).toBeLessThan(45);
+    expect(message!.at.length).toBeGreaterThan(0);
+
+    const legacyAt = Date.now();
+    const stub = env.ROOM.get(env.ROOM.idFromName(paired.room));
+    await runInDurableObject(stub, async (_instance, state) => {
+      state.storage.sql.exec("DROP TABLE car_inbox");
+      state.storage.sql.exec(`CREATE TABLE car_inbox (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL,
+        bot TEXT NOT NULL,
+        text TEXT NOT NULL,
+        at INTEGER NOT NULL
+      )`);
+      state.storage.sql.exec(
+        "INSERT INTO car_inbox (id, bot, text, at) VALUES ('legacy', 'Travel Bot', 'kept', ?)",
+        legacyAt,
+      );
+    });
+    const migrated = (await (await inbox(paired.room, paired.agentToken)).json()) as {
+      messages: Array<{ id: string; sentAt: string; sentAtMs: number; ageSeconds: number; stale: boolean; at: string }>;
+    };
+    const legacy = migrated.messages.find((item) => item.id === "legacy");
+    expect(legacy).toMatchObject({
+      id: "legacy",
+      at: new Date(legacyAt).toISOString(),
+      sentAt: new Date(legacyAt).toISOString(),
+      sentAtMs: legacyAt,
+      stale: false,
+    });
+    expect(legacy!.ageSeconds).toBeGreaterThanOrEqual(0);
+    expect(legacy!.ageSeconds).toBeLessThan(10);
+    car.close(1000, "done");
+  });
+
+  it("does not deliver a queued reply older than the max age", async () => {
+    const paired = await pair();
+    expect(
+      ((await (await reply(paired.room, paired.agentToken, { bot: "Travel Bot", text: "week old reply", replyTo: "m1" })).json()) as {
+        delivered: string;
+      }).delivered,
+    ).toBe("queued");
+    expect(
+      ((await (await reply(paired.room, paired.agentToken, { bot: "Travel Bot", text: "fresh reply" })).json()) as {
+        delivered: string;
+      }).delivered,
+    ).toBe("queued");
+    const stub = env.ROOM.get(env.ROOM.idFromName(paired.room));
+    const aged = await runInDurableObject(stub, async (_instance, state) => {
+      state.storage.sql.exec("UPDATE car_outbox SET at = ? WHERE text = ?", Date.now() - 6 * 60_000, "week old reply");
+      return state.storage.sql
+        .exec<{ text: string; at: number }>("SELECT text, at FROM car_outbox ORDER BY seq")
+        .toArray()
+        .map((row) => ({ text: String(row.text), at: Number(row.at) }));
+    });
+    expect(aged.map((row) => row.text)).toEqual(["week old reply", "fresh reply"]);
+    expect(Date.now() - aged[0].at).toBeGreaterThan(5 * 60_000);
+
+    const car = accept(await openSocket(paired.room, "car", paired.deviceToken));
+    const frames = collector(car);
+    car.send(JSON.stringify({ type: "car.sync" }));
+    expect(await frames.next((frame) => frame.type === "car.reply")).toMatchObject({
+      type: "car.reply",
+      bot: "Travel Bot",
+      text: "fresh reply",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(frames.seen.some((frame) => frame.includes("week old reply"))).toBe(false);
+    car.send(JSON.stringify({ type: "car.sync" }));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(frames.seen.filter((frame) => frame.includes("fresh reply"))).toHaveLength(1);
+    expect(frames.seen.some((frame) => frame.includes("week old reply"))).toBe(false);
+    car.close(1000, "done");
   });
 });

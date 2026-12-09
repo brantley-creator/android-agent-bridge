@@ -58,12 +58,13 @@ object CarFrames {
     const val MAX_TEXT = 2000
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun say(id: String, bot: String, text: String): String =
+    fun say(id: String, bot: String, text: String, sentAt: Long): String =
         buildJsonObject {
             put("type", "car.say")
             put("id", id)
             put("bot", bot.take(CarBots.MAX_NAME))
             put("text", text.trim().take(MAX_TEXT))
+            put("sentAt", sentAt)
         }.toString()
 
     fun sync(): String = buildJsonObject { put("type", "car.sync") }.toString()

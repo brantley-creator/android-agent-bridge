@@ -39,12 +39,16 @@ class CarModelTest {
 
     @Test
     fun sayFrameMatchesTheRelayProtocol() {
-        val frame = Json.parseToJsonElement(CarFrames.say("m1", "Travel Bot", "  find a hotel  ")).jsonObject
+        val sentAt = 1_796_836_180_000L
+        val raw = CarFrames.say("m1", "Travel Bot", "  find a hotel  ", sentAt)
+        assertTrue(raw.contains("\"sentAt\":$sentAt"))
+        val frame = Json.parseToJsonElement(raw).jsonObject
         assertEquals("car.say", frame["type"]!!.jsonPrimitive.content)
         assertEquals("m1", frame["id"]!!.jsonPrimitive.content)
         assertEquals("Travel Bot", frame["bot"]!!.jsonPrimitive.content)
         assertEquals("find a hotel", frame["text"]!!.jsonPrimitive.content)
-        assertEquals(CarFrames.MAX_TEXT, Json.parseToJsonElement(CarFrames.say("m", "b", "x".repeat(5000))).jsonObject["text"]!!.jsonPrimitive.content.length)
+        assertEquals(sentAt.toString(), frame["sentAt"]!!.jsonPrimitive.content)
+        assertEquals(CarFrames.MAX_TEXT, Json.parseToJsonElement(CarFrames.say("m", "b", "x".repeat(5000), sentAt)).jsonObject["text"]!!.jsonPrimitive.content.length)
         assertEquals("""{"type":"car.sync"}""", CarFrames.sync())
     }
 
@@ -55,6 +59,7 @@ class CarModelTest {
             CarFrames.parse("""{"type":"car.reply","bot":"Travel Bot","text":"Booked.","replyTo":"m1","at":"x"}"""),
         )
         assertEquals(CarInbound.Status("m1", "failed", 502), CarFrames.parse("""{"type":"car.status","id":"m1","webhook":"failed","status":502}"""))
+        assertEquals(CarInbound.Status("m1", "stale", 0), CarFrames.parse("""{"type":"car.status","id":"m1","webhook":"stale","status":0}"""))
         assertNull(CarFrames.parse("""{"type":"car.reply","bot":"","text":"x"}"""))
         // A phone RPC frame is never a car message.
         assertNull(CarFrames.parse("""{"id":"1","method":"tap","params":{"x":1,"y":2}}"""))

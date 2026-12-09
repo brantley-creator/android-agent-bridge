@@ -126,10 +126,10 @@ Tokens are 32 random bytes, encoded as base64url. Only SHA-256 hashes are stored
 
 Car chat frames are separate from the phone RPC envelope and never reach the phone-control handler. See `docs/CAR_CHAT.md`.
 
-- `GET /v1/room/:room/car` upgrades to WebSocket with the **device** token. Phone to relay: `{"type":"car.say","id","bot","text"}` (bot 1–64 chars, text 1–2000) and `{"type":"car.sync"}` (deliver queued replies). Relay to phone: `{"type":"car.ack","id","queued":true,"webhook":"pending"|"off"}`, `{"type":"car.status","id","webhook":"sent"|"failed","status"}`, `{"type":"car.reply","bot","text","replyTo"?,"at"}`, and `{"type":"car.error","error":"bad_frame"}`.
-- `POST /v1/room/:room/car/reply` with the **agent** token and `{bot, text, replyTo?}` returns `{ok, delivered:"live"|"queued"}`. Queued replies are kept for 24 hours (last 50).
-- `GET /v1/room/:room/car/inbox?after=<seq>&limit=<n>` with the **agent** token returns `{ok, messages:[{seq,id,bot,text,at}]}`. The inbox keeps 24 hours (last 200). Pairing a room again or revoking clears both queues.
-- If `CAR_WEBHOOK_URL` is set, each `car.say` is also POSTed there. Format and auth settings are in `docs/CAR_CHAT.md`.
+- `GET /v1/room/:room/car` upgrades to WebSocket with the **device** token. Phone to relay: `{"type":"car.say","id","bot","text","sentAt"}` (bot 1–64 chars, text 1–2000, `sentAt` epoch milliseconds when the driver spoke) and `{"type":"car.sync"}` (deliver queued replies). A missing or invalid `sentAt` is treated as the relay receive time. Relay to phone: `{"type":"car.ack","id","queued":true,"webhook":"pending"|"off"}`, `{"type":"car.status","id","webhook":"sent"|"failed"|"stale","status"}`, `{"type":"car.reply","bot","text","replyTo"?,"at"}`, and `{"type":"car.error","error":"bad_frame"}`. `webhook:"stale"` means the message was stored and not forwarded.
+- `POST /v1/room/:room/car/reply` with the **agent** token and `{bot, text, replyTo?}` returns `{ok, delivered:"live"|"queued"}`. Queued replies are kept for 24 hours (last 50). On `car.sync`, a queued reply older than `CAR_MAX_AGE_SECONDS` (default 300) is deleted and not delivered.
+- `GET /v1/room/:room/car/inbox?after=<seq>&limit=<n>` with the **agent** token returns `{ok, messages:[{seq,id,bot,text,at,sentAt,sentAtMs,ageSeconds,stale}]}`. `sentAt` is when the driver spoke (ISO, falling back to `at`). `ageSeconds` and `stale` are computed at read time. The inbox keeps 24 hours (last 200). Pairing a room again or revoking clears both queues.
+- If `CAR_WEBHOOK_URL` is set, a `car.say` is POSTed there only when it is not older than `CAR_MAX_AGE_SECONDS`. The body keeps `at` (receive time) and adds `sentAt`, `sentAtMs`, `receivedAt`, `ageSeconds`, and `stale` (`false` on a delivered webhook). There is no webhook retry. Format and auth settings are in `docs/CAR_CHAT.md`.
 
 ## Deep link
 

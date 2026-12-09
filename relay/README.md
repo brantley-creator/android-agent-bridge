@@ -47,7 +47,9 @@ Webhook secrets are all optional. Set them with `npx wrangler secret put <NAME>`
 - `CAR_WEBHOOK_AUTH_HEADER`: header name, default `Authorization`.
 - `CAR_WEBHOOK_AUTH_SCHEME`: prefix before the key, default `Bearer`; `none` sends the bare key.
 
-The request is `POST` with JSON `{type:"car.say", id, bot, text, message, at, room, replyUrl}`. Full details are in `docs/CAR_CHAT.md` in the main repository.
+`CAR_MAX_AGE_SECONDS` is not a secret (default 300). Set it as a Worker variable, or in `.dev.vars` for local dev. A `car.say` older than that many seconds is stored in the inbox and not POSTed. The phone is told with `car.status` and `webhook:"stale"`. A queued `car.reply` older than the same limit is dropped when the phone syncs. The webhook is a single attempt with no retry; any future retry must check this age again and skip a message that is past it.
+
+The request is `POST` with JSON `{type:"car.say", id, bot, text, message, at, sentAt, sentAtMs, receivedAt, ageSeconds, stale, room, replyUrl}`. `at` and `receivedAt` are when the relay got the frame. `sentAt` is when the driver spoke. Full details are in `docs/CAR_CHAT.md` in the main repository.
 
 ## Local dev
 
